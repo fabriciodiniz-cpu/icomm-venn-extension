@@ -1,0 +1,579 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<title>Diagrama de Venn — Icomm</title>
+<script src="./tableau.extensions.1.latest.min.js"></script>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; width: 100%;
+    font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+    background: #ffffff; overflow: hidden; }
+  #wrap { width: 100vw; height: 100vh; position: relative; }
+  svg { width: 100%; height: 100%; display: block; }
+  #empty { position: absolute; inset: 0; display: flex; align-items: center;
+    justify-content: center; text-align: center; color: #888; font-size: 14px;
+    padding: 24px; background: #fafafa; }
+  #empty.hidden { display: none; }
+  .set-name { font-weight: 700; }
+  .set-total { font-weight: 500; fill: #666; }
+  .region-value { font-weight: 800; text-anchor: middle; dominant-baseline: central; }
+  .center-value { fill: #ffffff; }
+  #debug { position: fixed; bottom: 0; left: 0; right: 0; max-height: 35%; overflow: auto;
+    background: rgba(255,255,243,0.97); border-top: 1px solid #d0c890; font-family: Consolas, monospace;
+    font-size: 11px; padding: 6px 10px; color: #333; line-height: 1.4; z-index: 9; }
+  #debug.hidden { display: none; }
+  #debug-toggle { position: fixed; top: 6px; right: 6px; z-index: 10; background: #fafafa;
+    border: 1px solid #ccc; cursor: pointer; font-size: 11px; padding: 3px 8px; }
+  #debug table { border-collapse: collapse; }
+  #debug th, #debug td { border: 1px solid #ccc; padding: 2px 6px; text-align: left; }
+  #debug .src { color: #b06000; font-weight: 700; }
+</style>
+</head>
+<body>
+  <div id="wrap">
+    <svg id="svg" viewBox="0 0 800 600" preserveAspectRatio="xMidYMid meet"></svg>
+    <div id="empty" class="hidden"></div>
+    <button id="debug-toggle" type="button">debug</button>
+    <div id="debug" class="hidden"></div>
+  </div>
+
+<script>
+"use strict";
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+// Paleta inspirada na referência iStock (3 cores vivas, alta saturação)
+const PALETTE = [
+  { fill: "#00BFA6", label: "#00897B" },  // teal
+  { fill: "#E91E63", label: "#AD1457" },  // magenta
+  { fill: "#FFC107", label: "#F57F17" }   // amber
+];
+
+function el(name, attrs, text) {
+  const node = document.createElementNS(SVG_NS, name);
+  if (attrs) for (const k in attrs) node.setAttribute(k, attrs[k]);
+  if (text != null) node.textContent = text;
+  return node;
+}
+
+function fmt(n) {
+  if (n == null || isNaN(n)) return "0";
+  const abs = Math.abs(n);
+  if (abs >= 1e9) return (n / 1e9).toFixed(1).replace(".", ",") + "B";
+  if (abs >= 1e6) return (n / 1e6).toFixed(1).replace(".", ",") + "M";
+  if (abs >= 1e3) return (n / 1e3).toFixed(1).replace(".", ",") + "k";
+  if (Number.isInteger(n)) return n.toLocaleString("pt-BR");
+  return n.toLocaleString("pt-BR", { maximumFractionDigits: 1 });
+}
+
+function showEmpty(msg) {
+  const e = document.getElementById("empty");
+  e.textContent = msg;
+  e.classList.remove("hidden");
+  document.getElementById("svg").innerHTML = "";
+}
+
+function hideEmpty() { document.getElementById("empty").classList.add("hidden"); }
+
+function unwrapCell(cell) {
+  if (cell == null) return null;
+  if (typeof cell === "object") {
+    if (cell.value !== undefined) return cell.value;
+    if (cell.nativeValue !== undefined) return cell.nativeValue;
+    if (cell.formattedValue !== undefined) return cell.formattedValue;
+    return null;
+  }
+  return cell;
+}
+
+function pickBoolish(row, idx) {
+  if (idx < 0) return false;
+  const v = unwrapCell(row[idx]);
+  if (v === true) return true;
+  if (v === false || v == null) return false;
+  if (typeof v === "number") return v !== 0;
+  if (typeof v === "string") {
+    const s = v.toLowerCase().trim();
+    if (s === "true" || s === "verdadeiro" || s === "sim" || s === "yes") return true;
+    if (s === "false" || s === "falso" || s === "nao" || s === "não" || s === "no") return false;
+    // numérico em string
+    if (s === "1" || s === "1.0" || s === "1,0") return true;
+    if (s === "0" || s === "0.0" || s === "0,0") return false;
+  }
+  return false;
+}
+
+function parseLooseNumber(s) {
+  if (s == null) return NaN;
+  let str = String(s).trim();
+  if (!str) return NaN;
+  // tenta direto (US: "1234.56")
+  let n = Number(str);
+  if (!isNaN(n)) return n;
+  // remove qualquer coisa que não seja dígito, separador ou sinal
+  const clean = str.replace(/[^\d,.\-]/g, "");
+  // formato BR/EU "1.234.567,89"
+  const hasComma = clean.indexOf(",") >= 0;
+  const hasDot = clean.indexOf(".") >= 0;
+  if (hasComma && hasDot) {
+    // assume ponto = milhar, vírgula = decimal
+    n = Number(clean.replace(/\./g, "").replace(",", "."));
+    if (!isNaN(n)) return n;
+  }
+  if (hasComma && !hasDot) {
+    // vírgula como decimal
+    n = Number(clean.replace(",", "."));
+    if (!isNaN(n)) return n;
+  }
+  if (!hasComma && hasDot) {
+    // ponto como milhar SE houver 3 dígitos depois de cada ponto
+    if (/^-?\d{1,3}(\.\d{3})+$/.test(clean)) {
+      n = Number(clean.replace(/\./g, ""));
+      if (!isNaN(n)) return n;
+    }
+    // senão ponto é decimal — já foi tentado acima
+  }
+  return NaN;
+}
+
+function pickNumber(row, idx) {
+  if (idx < 0) return 1;
+  const cell = row[idx];
+  if (cell == null) return 0;
+  const v = unwrapCell(cell);
+  if (typeof v === "number") return v;
+  if (typeof v === "string") {
+    const n = parseLooseNumber(v);
+    if (!isNaN(n)) return n;
+  }
+  // último recurso: formattedValue
+  if (typeof cell === "object" && cell.formattedValue != null) {
+    const n = parseLooseNumber(cell.formattedValue);
+    if (!isNaN(n)) return n;
+  }
+  return 0;
+}
+
+function aggregate(dataTable, boolCols, measureIdx) {
+  const regions = {};
+  for (const row of dataTable.data) {
+    const memberships = boolCols.map(c => pickBoolish(row, c.index));
+    if (!memberships.some(Boolean)) continue;
+    const key = memberships.map(m => m ? "1" : "0").join("");
+    const val = pickNumber(row, measureIdx);
+    regions[key] = (regions[key] || 0) + val;
+  }
+  const totals = boolCols.map((_, i) => {
+    let t = 0;
+    for (const k in regions) if (k[i] === "1") t += regions[k];
+    return t;
+  });
+  return { regions, totals };
+}
+
+function renderTwo(svg, names, totals, regions) {
+  const W = 800, H = 600;
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  const r = 180;
+  const cy = H / 2 + 10;
+  const cx1 = W / 2 - 110;
+  const cx2 = W / 2 + 110;
+
+  const g = el("g", { style: "mix-blend-mode: multiply" });
+  g.appendChild(el("circle", { cx: cx1, cy, r, fill: PALETTE[0].fill, "fill-opacity": 0.6, stroke: PALETTE[0].fill, "stroke-width": 2 }));
+  g.appendChild(el("circle", { cx: cx2, cy, r, fill: PALETTE[1].fill, "fill-opacity": 0.6, stroke: PALETTE[1].fill, "stroke-width": 2 }));
+  svg.appendChild(g);
+
+  // Nome dos conjuntos (acima)
+  svg.appendChild(el("text", {
+    x: cx1 - 30, y: cy - r - 30, "text-anchor": "middle",
+    "font-size": 22, fill: PALETTE[0].label, class: "set-name"
+  }, names[0]));
+  svg.appendChild(el("text", {
+    x: cx2 + 30, y: cy - r - 30, "text-anchor": "middle",
+    "font-size": 22, fill: PALETTE[1].label, class: "set-name"
+  }, names[1]));
+
+  // Total por conjunto
+  svg.appendChild(el("text", {
+    x: cx1 - 30, y: cy - r - 8, "text-anchor": "middle",
+    "font-size": 14, class: "set-total"
+  }, "Total: " + fmt(totals[0])));
+  svg.appendChild(el("text", {
+    x: cx2 + 30, y: cy - r - 8, "text-anchor": "middle",
+    "font-size": 14, class: "set-total"
+  }, "Total: " + fmt(totals[1])));
+
+  // Valores das regiões
+  const onlyA = regions["10"] || 0;
+  const onlyB = regions["01"] || 0;
+  const both = regions["11"] || 0;
+
+  svg.appendChild(el("text", {
+    x: cx1 - r / 2 - 5, y: cy, "font-size": 36, class: "region-value", fill: "#1a1a1a"
+  }, fmt(onlyA)));
+  svg.appendChild(el("text", {
+    x: cx2 + r / 2 + 5, y: cy, "font-size": 36, class: "region-value", fill: "#1a1a1a"
+  }, fmt(onlyB)));
+  svg.appendChild(el("text", {
+    x: W / 2, y: cy, "font-size": 32, class: "region-value center-value"
+  }, fmt(both)));
+}
+
+function renderThree(svg, names, totals, regions) {
+  const W = 800, H = 700;
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  const r = 165;
+  const cx = W / 2, cy = H / 2 + 10;
+  const dx = 105, dy = 60, dyDown = 110;
+
+  const C = [
+    [cx - dx, cy - dy],
+    [cx + dx, cy - dy],
+    [cx, cy + dyDown]
+  ];
+
+  const g = el("g", { style: "mix-blend-mode: multiply" });
+  for (let i = 0; i < 3; i++) {
+    g.appendChild(el("circle", {
+      cx: C[i][0], cy: C[i][1], r,
+      fill: PALETTE[i].fill, "fill-opacity": 0.6,
+      stroke: PALETTE[i].fill, "stroke-width": 2
+    }));
+  }
+  svg.appendChild(g);
+
+  // Nomes (rótulos externos) — estilo "ribbon" simples
+  const labelPositions = [
+    { x: C[0][0] - r + 15, y: C[0][1] - r - 18, anchor: "start", color: PALETTE[0].label },
+    { x: C[1][0] + r - 15, y: C[1][1] - r - 18, anchor: "end", color: PALETTE[1].label },
+    { x: C[2][0], y: C[2][1] + r + 38, anchor: "middle", color: PALETTE[2].label }
+  ];
+  for (let i = 0; i < 3; i++) {
+    svg.appendChild(el("text", {
+      x: labelPositions[i].x, y: labelPositions[i].y,
+      "text-anchor": labelPositions[i].anchor,
+      "font-size": 22, fill: labelPositions[i].color, class: "set-name"
+    }, names[i]));
+    svg.appendChild(el("text", {
+      x: labelPositions[i].x, y: labelPositions[i].y + 18,
+      "text-anchor": labelPositions[i].anchor,
+      "font-size": 13, class: "set-total"
+    }, "Total: " + fmt(totals[i])));
+  }
+
+  // Posições aproximadas dos centróides das 7 regiões
+  const cxAll = (C[0][0] + C[1][0] + C[2][0]) / 3;
+  const cyAll = (C[0][1] + C[1][1] + C[2][1]) / 3;
+  const pos = {
+    "100": [C[0][0] - r * 0.55, C[0][1] - r * 0.15],
+    "010": [C[1][0] + r * 0.55, C[1][1] - r * 0.15],
+    "001": [C[2][0], C[2][1] + r * 0.55],
+    "110": [(C[0][0] + C[1][0]) / 2, C[0][1] - r * 0.25],
+    "101": [(C[0][0] + C[2][0]) / 2 - r * 0.15, (C[0][1] + C[2][1]) / 2 + r * 0.05],
+    "011": [(C[1][0] + C[2][0]) / 2 + r * 0.15, (C[1][1] + C[2][1]) / 2 + r * 0.05],
+    "111": [cxAll, cyAll]
+  };
+
+  for (const key in pos) {
+    const val = regions[key] || 0;
+    const isCenter = key === "111";
+    svg.appendChild(el("text", {
+      x: pos[key][0], y: pos[key][1],
+      "font-size": isCenter ? 28 : 24,
+      class: "region-value" + (isCenter ? " center-value" : ""),
+      fill: isCenter ? "#ffffff" : "#1a1a1a"
+    }, fmt(val)));
+  }
+}
+
+// ===================== diagnóstico =====================
+
+const DBG = { source: "?", spec: null, summary: null, underlying: null, setCols: [], measureIdx: -1, regions: null };
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;" }[c]));
+}
+
+function renderDebug() {
+  const d = document.getElementById("debug");
+  const lines = [];
+  lines.push('<div><span class="src">fonte de dados:</span> ' + escapeHtml(DBG.source) + '</div>');
+
+  if (DBG.spec) {
+    const encs = DBG.spec;
+    lines.push('<div><span class="src">visual spec encodings:</span> ' + encs.length + '</div>');
+    if (encs.length) {
+      lines.push('<table><tr><th>encoding id</th><th>field</th><th>aggregation</th></tr>' +
+        encs.map(e => `<tr><td>${escapeHtml(e.id)}</td><td>${escapeHtml(e.fieldName)}</td><td>${escapeHtml(e.aggregation || "")}</td></tr>`).join("") + '</table>');
+    }
+  }
+
+  if (DBG.summary) {
+    const s = DBG.summary;
+    lines.push(`<div><span class="src">summary data:</span> ${s.columns.length} cols, ${s.data.length} linhas</div>`);
+    lines.push('<table><tr><th>idx</th><th>fieldName</th><th>dataType</th><th>amostra row 0</th><th>row 1</th><th>row 2</th></tr>' +
+      s.columns.map((c, i) => {
+        const sample = [0,1,2].map(r => {
+          if (!s.data[r] || !s.data[r][i]) return "";
+          const cell = s.data[r][i];
+          const v = cell.nativeValue !== undefined ? cell.nativeValue : cell.value;
+          return escapeHtml(String(v));
+        });
+        return `<tr><td>${i}</td><td>${escapeHtml(c.fieldName)}</td><td>${escapeHtml(c.dataType)}</td><td>${sample[0]}</td><td>${sample[1]}</td><td>${sample[2]}</td></tr>`;
+      }).join("") + '</table>');
+  }
+
+  if (DBG.underlying) {
+    const u = DBG.underlying;
+    lines.push(`<div><span class="src">underlying data:</span> ${u.columns.length} cols, ${u.data.length} linhas (mostrando até 3)</div>`);
+  }
+
+  lines.push(`<div><span class="src">mapeamento detectado:</span> sets = [${DBG.setCols.map(c => `${c.index}:${c.fieldName}`).join(", ")}], measure idx = ${DBG.measureIdx}</div>`);
+
+  if (DBG.regions) {
+    lines.push('<div><span class="src">regiões agregadas:</span> ' + Object.entries(DBG.regions).map(([k,v]) => `${k}=${v}`).join(" | ") + '</div>');
+  }
+
+  d.innerHTML = lines.join("\n");
+}
+
+// ===================== leitura dos dados =====================
+
+// Lê visual specification e devolve uma lista plana de { id, fieldName, aggregation }
+async function readVisualSpec(worksheet) {
+  if (typeof worksheet.getVisualSpecificationAsync !== "function") return [];
+  let spec;
+  try { spec = await worksheet.getVisualSpecificationAsync(); }
+  catch (e) { return []; }
+  const buckets = [];
+  const marks = spec && (spec.activeMarksSpecification || spec.marksSpecifications && spec.marksSpecifications[0]);
+  const collectFrom = (encs) => {
+    for (const enc of (encs || [])) {
+      const id = enc.id || enc.encodingId || enc.encodingName || "";
+      const fields = enc.fields || (enc.field ? [enc.field] : []);
+      for (const f of fields) {
+        const fieldName = f.name || f.fieldName || f.caption || "";
+        const aggregation = f.aggregation || f.fieldAggregation || "";
+        if (fieldName) buckets.push({ id, fieldName, aggregation });
+      }
+    }
+  };
+  if (marks && marks.encodings) collectFrom(marks.encodings);
+  if (spec && spec.encodings) collectFrom(spec.encodings);
+  return buckets;
+}
+
+function matchColIdx(cols, fieldName) {
+  let i = cols.findIndex(c => c.fieldName === fieldName);
+  if (i >= 0) return i;
+  // tenta sem agregação/parênteses (e.g. "SUM(É Ativo)" vs "É Ativo")
+  const stripped = fieldName.replace(/^[A-Z]+\(([^)]*)\)$/, "$1");
+  i = cols.findIndex(c => c.fieldName === stripped || c.fieldName.replace(/^[A-Z]+\(([^)]*)\)$/, "$1") === stripped);
+  return i;
+}
+
+function plainCol(col, idx) {
+  // Tableau column objects expoem props via getters não-enumeráveis.
+  // Extrai explicitamente para um objeto plano.
+  return {
+    index: idx,
+    fieldName: col && col.fieldName,
+    dataType: col && col.dataType,
+    fieldId: col && col.fieldId
+  };
+}
+
+function resolveFromSpec(specEncodings, cols) {
+  let setCols = [], measureIdx = -1;
+  for (const e of specEncodings) {
+    const idx = matchColIdx(cols, e.fieldName);
+    if (idx < 0) continue;
+    if (e.id.indexOf("sets") >= 0 && setCols.length < 3) {
+      setCols.push(plainCol(cols[idx], idx));
+    } else if (e.id.indexOf("measure") >= 0 && measureIdx < 0) {
+      measureIdx = idx;
+    }
+  }
+  return { setCols, measureIdx };
+}
+
+function resolveByHeuristics(cols, data) {
+  const enriched = cols.map((c, i) => plainCol(c, i));
+  let setCols = enriched.filter(c => c.dataType === "bool").slice(0, 3);
+  let measureIdx = -1;
+  if (setCols.length < 2 && data && data.length) {
+    // sniff: colunas só com valores boolish nas primeiras linhas
+    const sample = data.slice(0, Math.min(30, data.length));
+    const boolish = enriched.filter(c => {
+      const distinct = new Set();
+      for (const row of sample) {
+        const cell = row[c.index];
+        if (!cell) continue;
+        const v = cell.nativeValue !== undefined ? cell.nativeValue : cell.value;
+        if (v === true || v === false) { distinct.add(v); continue; }
+        if (v == null) continue;
+        const s = String(v).toLowerCase().trim();
+        if (["true","verdadeiro","sim","yes"].includes(s)) distinct.add(true);
+        else if (["false","falso","nao","não","no"].includes(s)) distinct.add(false);
+        else if (s === "1") distinct.add(true);
+        else if (s === "0") distinct.add(false);
+        else { distinct.add("_other"); break; }
+      }
+      return distinct.size > 0 && distinct.size <= 2 && !distinct.has("_other");
+    }).slice(0, 3);
+    if (boolish.length >= 2) setCols = boolish;
+  }
+  // medida = primeira numérica que NÃO seja um dos sets
+  const setIdxSet = new Set(setCols.map(c => c.index));
+  measureIdx = enriched.findIndex(c => !setIdxSet.has(c.index) && (c.dataType === "int" || c.dataType === "float"));
+  return { setCols, measureIdx };
+}
+
+function aggregateSummary(dataTable, setCols, measureIdx) {
+  const regions = {};
+  for (const row of dataTable.data) {
+    const memberships = setCols.map(c => pickBoolish(row, c.index));
+    if (!memberships.some(Boolean)) continue;
+    const key = memberships.map(m => m ? "1" : "0").join("");
+    const val = pickNumber(row, measureIdx);
+    regions[key] = (regions[key] || 0) + val;
+  }
+  return regions;
+}
+
+function totalsFromRegions(setCount, regions) {
+  const totals = [];
+  for (let i = 0; i < setCount; i++) {
+    let t = 0;
+    for (const k in regions) if (k[i] === "1") t += regions[k];
+    totals.push(t);
+  }
+  return totals;
+}
+
+async function refresh(worksheet) {
+  try {
+    DBG.source = "?"; DBG.spec = null; DBG.summary = null; DBG.underlying = null;
+    DBG.setCols = []; DBG.measureIdx = -1; DBG.regions = null;
+
+    const summary = await worksheet.getSummaryDataAsync({ maxRows: 0, ignoreSelection: true });
+    DBG.summary = summary;
+
+    const specEncs = await readVisualSpec(worksheet);
+    DBG.spec = specEncs;
+
+    // 1) tenta resolver via visual spec + summary data
+    let { setCols, measureIdx } = resolveFromSpec(specEncs, summary.columns);
+    if (setCols.length < 2) {
+      const h = resolveByHeuristics(summary.columns, summary.data);
+      setCols = h.setCols; measureIdx = h.measureIdx;
+    } else if (measureIdx < 0) {
+      // spec achou sets mas não achou measure — pega a primeira numérica que sobrou
+      const setIdxSet = new Set(setCols.map(c => c.index));
+      measureIdx = summary.columns.findIndex((c, i) => !setIdxSet.has(i) && (c.dataType === "int" || c.dataType === "float"));
+      // se nada bater por dataType, pega qualquer coluna que pareça número pela amostra
+      if (measureIdx < 0 && summary.data && summary.data.length) {
+        for (let i = 0; i < summary.columns.length; i++) {
+          if (setIdxSet.has(i)) continue;
+          const v = unwrapCell(summary.data[0][i]);
+          if (typeof v === "number") { measureIdx = i; break; }
+          if (typeof v === "string" && !isNaN(parseLooseNumber(v))) { measureIdx = i; break; }
+        }
+      }
+    }
+    DBG.setCols = setCols; DBG.measureIdx = measureIdx;
+
+    if (setCols.length < 2) {
+      showEmpty('Faltam conjuntos. Veja o painel "debug" no canto inferior para diagnóstico.');
+      renderDebug();
+      return;
+    }
+
+    // 2) tenta agregar a partir do summary
+    let regions = aggregateSummary(summary, setCols, measureIdx);
+    let totals = totalsFromRegions(setCols.length, regions);
+    DBG.source = "summary";
+
+    // 3) se tudo veio zero (Tableau provavelmente agregou ATTR ou só 1 linha), busca underlying
+    const sumTotal = totals.reduce((a,b) => a+b, 0);
+    if (sumTotal === 0 && typeof worksheet.getUnderlyingTableDataAsync === "function") {
+      try {
+        const tables = await worksheet.getUnderlyingTablesAsync();
+        const tableId = (tables && tables[0] && tables[0].id) || null;
+        const u = tableId ? await worksheet.getUnderlyingTableDataAsync(tableId, { ignoreAliases: false, ignoreSelection: true, includeAllColumns: true, maxRows: 0 }) : null;
+        if (u) {
+          DBG.underlying = u;
+          // mapeia setCols/measure no underlying por fieldName
+          const setU = setCols.map(c => {
+            const fn = c.fieldName || "";
+            const stripped = fn.replace(/^[A-Z]+\(([^)]*)\)$/, "$1");
+            const idx = u.columns.findIndex(uc => uc.fieldName === stripped || uc.fieldName === fn);
+            return idx >= 0 ? plainCol(u.columns[idx], idx) : null;
+          });
+          let measU = -1;
+          if (measureIdx >= 0) {
+            const mname = summary.columns[measureIdx].fieldName;
+            const stripped = mname.replace(/^[A-Z]+\(([^)]*)\)$/, "$1");
+            measU = u.columns.findIndex(uc => uc.fieldName === stripped || uc.fieldName === mname);
+          }
+          if (setU.every(Boolean) && setU.length >= 2) {
+            DBG.setCols = setU; DBG.measureIdx = measU;
+            regions = aggregateSummary({ data: u.data }, setU, measU);
+            totals = totalsFromRegions(setU.length, regions);
+            DBG.source = "underlying";
+          }
+        }
+      } catch (e) { /* segue com summary mesmo */ }
+    }
+
+    DBG.regions = regions;
+
+    hideEmpty();
+    const svg = document.getElementById("svg");
+    svg.innerHTML = "";
+    const finalSetCols = DBG.setCols;
+    const names = finalSetCols.map(c => c.fieldName.replace(/^[A-Z]+\(([^)]*)\)$/, "$1"));
+    if (finalSetCols.length === 2) renderTwo(svg, names, totals, regions);
+    else renderThree(svg, names, totals, regions);
+
+    renderDebug();
+  } catch (err) {
+    showEmpty("Erro ao ler dados: " + (err && err.message ? err.message : err));
+    renderDebug();
+  }
+}
+
+function bindEvents(worksheet) {
+  const T = (typeof tableau !== "undefined" && tableau.TableauEventType) || {};
+  const events = [T.SummaryDataChanged, T.FilterChanged, T.MarkSelectionChanged].filter(Boolean);
+  for (const ev of events) {
+    try { worksheet.addEventListener(ev, () => refresh(worksheet)); } catch (e) { /* ignore */ }
+  }
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  const btn = document.getElementById("debug-toggle");
+  const panel = document.getElementById("debug");
+  if (btn && panel) btn.addEventListener("click", () => panel.classList.toggle("hidden"));
+
+  if (typeof tableau === "undefined" || !tableau.extensions) {
+    showEmpty("Tableau Extensions API não carregada. Verifique a conexão com a internet ou hospede tableau.extensions.1.latest.min.js junto desta página.");
+    return;
+  }
+  tableau.extensions.initializeAsync().then(() => {
+    const wc = tableau.extensions.worksheetContent;
+    if (!wc || !wc.worksheet) {
+      showEmpty("Esta extensão precisa rodar como Viz Extension (na área de marcas de uma planilha).");
+      return;
+    }
+    const worksheet = wc.worksheet;
+    refresh(worksheet);
+    bindEvents(worksheet);
+  }).catch(err => {
+    showEmpty("Falha ao inicializar: " + (err && err.message ? err.message : err));
+  });
+});
+</script>
+</body>
+</html>
